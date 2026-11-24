@@ -690,62 +690,125 @@ typeset -U path PATH
 path=("$HOME/.local/bin" "$HOME/.bun/bin" "$HOME/.cargo/bin" $path)
 export BUN_INSTALL="$HOME/.bun"
 
-# fzf (each setting is only applied if the tool it relies on is installed,
-# so a failed install can't break the shell)
+# fzf
 export FZF_DEFAULT_OPTS='--height 40% --layout=reverse --border'
+
 if (( $+commands[fd] )); then
   export FZF_DEFAULT_COMMAND='fd --type f --hidden --follow --exclude .git'
   export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
   export FZF_ALT_C_COMMAND='fd --type d --hidden --follow --exclude .git'
 fi
-(( $+commands[bat] )) && export FZF_CTRL_T_OPTS="--preview 'bat --color=always --line-range :200 {}'"
-(( $+commands[eza] )) && export FZF_ALT_C_OPTS="--preview 'eza --tree --level=2 --icons auto --color=always {}'"
+
+(( $+commands[bat] )) && \
+  export FZF_CTRL_T_OPTS="--preview 'bat --color=always --line-range :200 {}'"
+
+(( $+commands[eza] )) && \
+  export FZF_ALT_C_OPTS="--preview 'eza --tree --level=2 --icons auto --color=always {}'"
 
 # Colored man pages
-(( $+commands[bat] )) && export MANPAGER="sh -c 'col -bx | bat -l man -p'"
+(( $+commands[bat] )) && \
+  export MANPAGER="sh -c 'col -bx | bat -l man -p'"
 
-# Modern replacements. find/du are deliberately not aliased: fd and dust take
-# different arguments, so aliasing them breaks pasted commands and scripts.
+# Modern replacements
 if (( $+commands[eza] )); then
   alias ls='eza -F -s type --git --icons auto'
   alias la='eza -AF -s type --git --icons auto'
   alias ll='eza -lbHAF -s type --git --icons auto'
   alias lt='eza --tree --level=2 -F --git --icons auto'
 fi
+
 (( $+commands[bat] ))        && alias cat='bat --paging=never'
 (( $+commands[btop] ))       && alias top='btop'
 (( $+commands[lazygit] ))    && alias lg='lazygit'
 (( $+commands[lazydocker] )) && alias lzd='lazydocker'
+
+# Navigation and utilities
 cmkdir() {
-    mkdir -p -- "$1" && cd -- "$1"
+  [[ -n "$1" ]] || {
+    printf 'Usage: cmkdir DIRECTORY\n' >&2
+    return 2
+  }
+  mkdir -p -- "$1" && cd -- "$1"
 }
+
 alias ..='cd ..'
 alias ...='cd ../..'
 alias c='clear'
 
 alias zshconfig='nano ~/.zshrc'
-alias ohmyzsh="nano ~/.oh-my-zsh"
+alias ohmyzsh='nano ~/.oh-my-zsh'
 
-# Completions are generated once and sourced from cache on later shell starts.
+# uv
 if (( $+commands[uv] )); then
+  uvn() {
+    local project_file="pyproject.toml"
+
+    # Initialize project
+    uv init "$@" || return $?
+
+    # Validate project configuration
+    if [[ ! -f "$project_file" ]]; then
+      printf 'Error: %s not found.\n' "$project_file" >&2
+      return 1
+    fi
+
+    # Install development dependencies
+    printf '\n==> Installing development dependencies...\n'
+    uv add --dev ruff ty uv-script || return $?
+
+    # Check whether scripts are already configured
+    if grep -qE '^[[:space:]]*\[tool\.uvs\.scripts\][[:space:]]*(#.*)?$' "$project_file"; then
+      printf '\n==> Scripts configuration already exists; skipping.\n'
+    else
+      # Add project scripts
+      printf '\n==> Configuring development scripts...\n'
+      cat >> "$project_file" <<'TOML'
+
+[tool.uvs.scripts]
+format = "ruff format"
+format-check = "ruff format --check"
+lint = "ruff check"
+lint-fix = "ruff check --fix"
+typecheck = "ty check"
+qa = ["format-check", "lint", "typecheck"]
+fix = ["format", "lint-fix"]
+TOML
+    fi
+
+    printf '\n==> Project initialized successfully!\n'
+    printf '\nAvailable commands:\n'
+    printf '  uv run qa        Run all checks\n'
+    printf '  uv run fix       Fix formatting and lint issues\n'
+    printf '  uv run format    Format code\n'
+    printf '  uv run lint      Check lint issues\n'
+    printf '  uv run typecheck Run type checks\n'
+  }
+
+  # uv completion
   uv_completion="$HOME/.cache/fedora-setup/uv.zsh"
-  if [[ ! -s $uv_completion ]]; then
+
+  if [[ ! -s "$uv_completion" ]]; then
     mkdir -p "${uv_completion:h}"
     uv generate-shell-completion zsh >| "$uv_completion" 2>/dev/null
   fi
-  [[ -s $uv_completion ]] && source "$uv_completion"
+
+  [[ -s "$uv_completion" ]] && source "$uv_completion"
 fi
+
+# uvx completion
 if (( $+commands[uvx] )); then
   uvx_completion="$HOME/.cache/fedora-setup/uvx.zsh"
-  if [[ ! -s $uvx_completion ]]; then
+
+  if [[ ! -s "$uvx_completion" ]]; then
     mkdir -p "${uvx_completion:h}"
     uvx --generate-shell-completion zsh >| "$uvx_completion" 2>/dev/null
   fi
-  [[ -s $uvx_completion ]] && source "$uvx_completion"
+
+  [[ -s "$uvx_completion" ]] && source "$uvx_completion"
 fi
 
 # Prompt and navigation (keep last)
-(( $+commands[zoxide]   )) && eval "$(zoxide init zsh)"
+(( $+commands[zoxide] ))   && eval "$(zoxide init zsh)"
 (( $+commands[starship] )) && eval "$(starship init zsh)"
 EOF
     echo "$ZSHRC_END"
