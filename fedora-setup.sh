@@ -200,6 +200,7 @@ install_multimedia() {
 
 NEEDS_MOK=0
 NV_REBOOT=0
+GPU_UNLOCK_REBOOT=0
 HYBRID=0
 MOK_CERT=/etc/pki/akmods/certs/public_key.der
 
@@ -320,6 +321,64 @@ setup_nvidia() {
   NV_REBOOT=1
 }
 
+
+# Install gpu-unlock only when lspci identifies a model in the supported list.
+# The module performs its own PCI-ID check and skips unsupported devices.
+setup_gpu_unlock() {
+  local devices repo sb_state dkms_dropin
+  detect_gpus
+  if ((!HAS_NVIDIA)); then
+    echo "No NVIDIA GPU detected; skipping gpu-unlock."
+    return 0
+  fi
+  [[ $(uname -m) == x86_64 ]] || {
+    warn "gpu-unlock currently builds for x86_64; skipping on $(uname -m)."
+    return 0
+  }
+
+  dnf_install pciutils git make
+  have lspci && have git && have make || return 1
+  devices=$(lspci -D -d 10de: 2>/dev/null || true)
+  if ! grep -Eiq 'GeForce RTX (2060( SUPER)?|2070( SUPER)?|2080( SUPER| Ti)?|3050|3060( Ti)?|3070( Ti)?|3080( Ti)?|3090( Ti)?|4050|4060( Ti)?|4070( SUPER| Ti( SUPER)?)?|4080( SUPER)?|4090( D)?)([^[:digit:]]|$)|Titan RTX' <<<"$devices"; then
+    echo "No supported RTX 20/30/40 GPU detected; skipping gpu-unlock."
+    return 0
+  fi
+  echo "Supported GPU detected; installing gpu-unlock."
+
+  # On Secure Boot systems, use the RPM Fusion akmods key to sign the DKMS
+  # module. prepare_secure_boot also tracks whether this key must be enrolled.
+  dnf_install mokutil
+  have mokutil || return 1
+  sb_state=$(mokutil --sb-state 2>&1 || true)
+  if grep -qi 'SecureBoot enabled' <<<"$sb_state"; then
+    dnf_install kmodtool akmods openssl
+    prepare_secure_boot || return 1
+    dkms_dropin=/etc/dkms/framework.conf.d/zz-gpu-unlock-akmods-key.conf
+    sudo install -d -m 0755 /etc/dkms/framework.conf.d || return 1
+    printf '%s\n' \
+      'mok_signing_key=/etc/pki/akmods/private/private_key.priv' \
+      'mok_certificate=/etc/pki/akmods/certs/public_key.der' \
+      | sudo tee "$dkms_dropin" >/dev/null || return 1
+  fi
+
+  # Fedora make install needs DNF builddep from one of these plugin packages.
+  sudo dnf install -y dnf5-plugins 2>/dev/null || sudo dnf install -y dnf-plugins-core || return 1
+  repo=$(scratch_dir)/gpu-unlock
+  git clone --depth 1 https://github.com/Zagitta/gpu-unlock "$repo" || return 1
+  (cd "$repo" && make install) || return 1
+
+  if ! have grubby; then
+    warn "grubby is unavailable; add gpu_unlock.targets=all to the Fedora kernel command line manually."
+    return 1
+  fi
+  if grubby --info=ALL 2>/dev/null | grep -q 'gpu_unlock\.targets='; then
+    echo "Keeping the existing gpu_unlock.targets kernel option."
+  else
+    sudo grubby --update-kernel=ALL --args="gpu_unlock.targets=all" || return 1
+  fi
+  GPU_UNLOCK_REBOOT=1
+}
+
 enroll_mok() {
   ((NEEDS_MOK)) || return 0
   if [[ ! -t 0 ]]; then
@@ -328,7 +387,7 @@ enroll_mok() {
   fi
   echo
   echo "Secure Boot is enabled. Choose a one-time password now; on the next boot pick"
-  echo "'Enroll MOK' -> Continue -> Yes and enter that password so the NVIDIA driver can load."
+  echo "'Enroll MOK' -> Continue -> Yes and enter that password so signed kernel modules can load."
   sudo mokutil --import "$MOK_CERT"
 }
 
@@ -532,6 +591,11 @@ install_localsend() {
 }
 
 install_unity_hub() {
+  if [[ $(uname -m) != x86_64 ]]; then
+    warn "Unity Hub is only packaged for x86_64; skipping."
+    return 0
+  fi
+  pkg_installed unityhub && return 0
   sudo tee /etc/yum.repos.d/unityhub.repo >/dev/null <<'EOF'
 [unityhub]
 name=Unity Hub
@@ -541,7 +605,8 @@ gpgcheck=1
 gpgkey=https://hub.unity3d.com/linux/repos/rpm/stable/repodata/repomd.xml.key
 repo_gpgcheck=1
 EOF
-  sudo dnf install -y unityhub
+  # Don't leave a repo behind that could break later dnf runs.
+  sudo dnf install -y unityhub || { sudo rm -f /etc/yum.repos.d/unityhub.repo; return 1; }
 }
 
 install_uv() { have uv || curl_sh https://astral.sh/uv/install.sh UV_NO_MODIFY_PATH=1 sh; }
@@ -609,7 +674,24 @@ install_nerd_font() {
 ZSHRC_BEGIN='# >>> fedora-setup >>>'
 ZSHRC_END='# <<< fedora-setup <<<'
 
-clone_if_missing() { [[ -d $2/.git ]] || { rm -rf "$2"; git clone --depth=1 "$1" "$2"; }; }
+# Keep any usable plugin (git clone, tarball or symlink); move anything else
+# aside instead of deleting it.
+clone_if_missing() {
+  local url=$1 dir=$2
+  [[ -f $dir/${dir##*/}.plugin.zsh ]] && return 0
+  if [[ -e $dir || -L $dir ]]; then
+    mv "$dir" "$dir.broken.$(date +%s)" || return 1
+  fi
+  git clone --depth=1 "$url" "$dir"
+}
+
+# Fail if a managed-block start marker has no matching end marker; deleting
+# that "block" would remove everything down to the end of the file.
+managed_block_ok() {
+  awk -v b="$ZSHRC_BEGIN" -v e="$ZSHRC_END" \
+    '$0 == b { if (inside) bad = 1; inside = 1 } $0 == e { inside = 0 }
+     END { exit (inside || bad) }' "$1"
+}
 
 # Plugins we want enabled. zsh-syntax-highlighting must stay last.
 OMZ_PLUGINS=(git sudo docker docker-compose fzf zsh-autosuggestions)
@@ -633,10 +715,10 @@ ensure_omz_plugins() {
       [[ " ${new[*]-} " == *" $p "* ]] || new+=("$p")
     done
     new+=(zsh-syntax-highlighting)
-    sed -i -E "s|^plugins=\([^)]*\)[[:space:]]*$|plugins=(${new[*]})|" "$rc"
+    sed --follow-symlinks -i -E "s|^plugins=\([^)]*\)[[:space:]]*$|plugins=(${new[*]})|" "$rc"
   else
     # Add a default only when no plugins declaration exists at all.
-    sed -i '0,/^source .*oh-my-zsh\.sh/s//plugins=(git)\n&/' "$rc"
+    sed --follow-symlinks -i '0,/^source .*oh-my-zsh\.sh/s//plugins=(git)\n&/' "$rc"
   fi
 }
 
@@ -661,7 +743,11 @@ setup_shell() {
   clone_if_missing https://github.com/zsh-users/zsh-autosuggestions "$custom/plugins/zsh-autosuggestions" || return 1
   clone_if_missing https://github.com/zsh-users/zsh-syntax-highlighting "$custom/plugins/zsh-syntax-highlighting" || return 1
 
-  [[ -f $rc ]] || touch "$rc"
+  [[ -f $rc ]] || touch "$rc" || return 1
+  if ! managed_block_ok "$rc"; then
+    warn "$rc has '$ZSHRC_BEGIN' without a matching '$ZSHRC_END'; fix it, then re-run."
+    return 1
+  fi
   [[ -f $rc.pre-setup ]] || cp "$rc" "$rc.pre-setup"
   # Make sure the file ends with a newline before we append anything.
   [[ -z $(tail -c1 "$rc") ]] || echo >> "$rc"
@@ -678,11 +764,11 @@ EOF
   fi
 
   # Starship draws the prompt, so disable the Oh My Zsh theme.
-  sed -i 's/^ZSH_THEME=.*/ZSH_THEME=""/' "$rc"
+  sed --follow-symlinks -i 's/^ZSH_THEME=.*/ZSH_THEME=""/' "$rc"
   ensure_omz_plugins "$rc"
 
   # Replace our managed block so re-runs don't duplicate it.
-  sed -i "\\|^$ZSHRC_BEGIN\$|,\\|^$ZSHRC_END\$|d" "$rc"
+  sed --follow-symlinks -i "\\|^$ZSHRC_BEGIN\$|,\\|^$ZSHRC_END\$|d" "$rc"
   {
     echo "$ZSHRC_BEGIN"
     cat <<'EOF'
@@ -722,6 +808,31 @@ alias c='clear'
 
 alias zshconfig='nano ~/.zshrc'
 alias ohmyzsh="nano ~/.oh-my-zsh"
+
+if (( $+commands[claude] )); then
+    alias claude-so='claude --model sonnet --advisor opus'
+    alias claude-o='claude --model opus --advisor off'
+    waitclaude() {
+        if [[ $# -lt 1 || -z "$1" ]]; then
+            echo "Usage: waitclaude <session-id> [hours] [minutes]"
+            return 1
+        fi
+
+        local session_id="$1"
+        local h="${2:-0}"
+        local m="${3:-0}"
+
+        if ! [[ "$h" =~ ^[0-9]+$ && "$m" =~ ^[0-9]+$ ]]; then
+            echo "Error: hours and minutes must be non-negative integers."
+            return 1
+        fi
+
+        local seconds=$(( h * 3600 + m * 60 ))
+        echo "Waiting ${h}h ${m}m before resuming session ${session_id}..."
+        sleep "$seconds" &&
+            claude --resume "$session_id" -p "Continue"
+    }
+fi
 
 # Completions are generated once and sourced from cache on later shell starts.
 if (( $+commands[uv] )); then
@@ -796,13 +907,372 @@ EOF
       && { have wezterm || flatpak info --system org.wezfurlong.wezterm >/dev/null 2>&1; }; then
     write_if_missing "$HOME/.config/wezterm/wezterm.lua" <<'EOF'
 local wezterm = require 'wezterm'
+local act = wezterm.action
+local nf = wezterm.nerdfonts
 local config = wezterm.config_builder()
 
-config.font = wezterm.font 'JetBrainsMono Nerd Font'
-config.font_size = 12.0
-config.color_scheme = 'Catppuccin Mocha'
-config.hide_tab_bar_if_only_one_tab = true
+-- =========================================================
+-- Palette · Neon Abyss (soft)
+-- =========================================================
+
+local c = {
+  void    = '#08080e',
+  bg      = '#0d0d15',
+  panel   = '#1a1a26',
+  overlay = '#2b2b40',
+  muted   = '#646682',
+  text    = '#dde2f8',
+
+  cyan    = '#4dc3c6',
+  pink    = '#e06ea4',
+  violet  = '#ab8fe7',
+  green   = '#79e2b0',
+  yellow  = '#e4cb81',
+  red     = '#e17184',
+  blue    = '#7aaae3',
+}
+
+-- =========================================================
+-- Typography
+-- =========================================================
+
+config.font = wezterm.font_with_fallback {
+  { family = 'JetBrainsMono Nerd Font', weight = 'Medium' },
+  'Noto Color Emoji',
+}
+config.font_size = 12
+config.freetype_load_target = 'Light'
+
+-- =========================================================
+-- Colors
+-- =========================================================
+
+config.colors = {
+  foreground = c.text,
+  background = c.bg,
+
+  cursor_bg = c.pink,
+  cursor_border = c.pink,
+  cursor_fg = c.void,
+
+  selection_bg = '#40375c',
+  selection_fg = '#ffffff',
+
+  split = c.violet,
+  scrollbar_thumb = c.overlay,
+  compose_cursor = c.yellow,
+
+  --        black      red    green    yellow    blue    magenta   cyan    white
+  ansi    = { c.overlay, c.red, c.green, c.yellow, c.blue, c.violet, c.cyan, '#c0c6e0' },
+  brights = { c.muted, '#e891a2', '#9eebc7', '#eddcab', '#a0c3eb', '#c8b6ef', '#94e2e3', '#ffffff' },
+
+  tab_bar = {
+    background = c.void,
+    new_tab = { bg_color = c.void, fg_color = c.muted },
+    new_tab_hover = { bg_color = c.void, fg_color = c.cyan },
+  },
+}
+
+-- =========================================================
+-- Window
+-- =========================================================
+
+config.window_background_gradient = {
+  orientation = { Linear = { angle = -45.0 } },
+  colors = { '#08080e', '#100e1c', '#1a162b', '#0f151f' },
+  interpolation = 'CatmullRom',
+  blend = 'Oklab',
+}
+config.window_background_opacity = 0.71
+
+config.window_decorations = 'TITLE|RESIZE'
+local pad = 18
+config.window_padding = { left = pad, right = pad, top = pad, bottom = pad }
+
+-- Center the text grid so leftover space is split evenly.
+-- Only newer builds have this option; older ones skip it.
+pcall(function()
+  config.window_content_alignment = { horizontal = 'Center', vertical = 'Center' }
+end)
+
+local border = '2px'
+config.window_frame = {
+  border_left_width = border,
+  border_right_width = border,
+  border_top_height = border,
+  border_bottom_height = border,
+  border_left_color = c.violet,
+  border_right_color = c.cyan,
+  border_top_color = c.violet,
+  border_bottom_color = c.cyan,
+}
+
+-- Dim unfocused panes so the active one stands out
+config.inactive_pane_hsb = { saturation = 0.7, brightness = 0.55 }
+
+config.initial_cols = 120
+config.initial_rows = 35
+config.adjust_window_size_when_changing_font_size = false
+config.window_close_confirmation = 'AlwaysPrompt'
+
+-- =========================================================
+-- Cursor
+-- =========================================================
+
+config.default_cursor_style = 'BlinkingBar'
+config.cursor_thickness = '2px'
+config.cursor_blink_rate = 550
+config.cursor_blink_ease_in = 'EaseIn'
+config.cursor_blink_ease_out = 'EaseOut'
+
+-- =========================================================
+-- Tab bar
+-- =========================================================
+
+config.use_fancy_tab_bar = false
+config.tab_bar_at_bottom = true
+config.hide_tab_bar_if_only_one_tab = false -- keeps the status bar visible
+config.tab_max_width = 32
+config.switch_to_last_active_tab_when_closing_tab = true
+config.status_update_interval = 1000
+
+local LEFT_CAP = nf.ple_left_half_circle_thick
+local RIGHT_CAP = nf.ple_right_half_circle_thick
+
+-- Append a rounded "pill" to a list of format items
+local function pill(items, color, text_color, text)
+  local parts = {
+    { Background = { Color = c.void } },
+    { Foreground = { Color = color } },
+    { Text = LEFT_CAP },
+    { Background = { Color = color } },
+    { Foreground = { Color = text_color } },
+    { Text = text },
+    { Background = { Color = c.void } },
+    { Foreground = { Color = color } },
+    { Text = RIGHT_CAP },
+    { Text = ' ' },
+  }
+  for _, part in ipairs(parts) do
+    table.insert(items, part)
+  end
+end
+
+-- =========================================================
+-- Tabs
+-- =========================================================
+
+local process_icons = {
+  nvim = nf.custom_vim, vim = nf.custom_vim,
+  git = nf.md_git, lazygit = nf.md_git,
+  python = nf.md_language_python, python3 = nf.md_language_python,
+  node = nf.md_nodejs, npm = nf.md_nodejs,
+  go = nf.md_language_go,
+  cargo = nf.md_language_rust, rustc = nf.md_language_rust,
+  lua = nf.md_language_lua,
+  docker = nf.md_docker, kubectl = nf.md_kubernetes,
+  ssh = nf.md_ssh,
+  htop = nf.md_chart_donut, btop = nf.md_chart_donut,
+  psql = nf.md_database, mysql = nf.md_database, sqlite3 = nf.md_database,
+  fzf = nf.md_magnify, rg = nf.md_magnify, grep = nf.md_magnify,
+  less = nf.md_file_document, man = nf.md_file_document,
+  make = nf.md_hammer_wrench, cmake = nf.md_hammer_wrench,
+}
+
+local function basename(path)
+  return (path or ''):match('[^/\\]+$') or ''
+end
+
+wezterm.on('format-tab-title', function(tab, tabs, panes, cfg, hover, max_width)
+  local pane = tab.active_pane
+  local process = basename(pane.foreground_process_name):lower():gsub('%.exe$', '')
+  local icon = process_icons[process] or nf.md_console
+
+  -- A name you set on the tab wins over the program's title
+  local title = tab.tab_title
+  if not title or title == '' then title = pane.title end
+  if title == '' then title = 'Terminal' end
+
+  local color, text_color = c.panel, c.muted
+  if tab.is_active then
+    color, text_color = c.violet, c.void
+  elseif hover then
+    color, text_color = c.overlay, c.text
+  else
+    for _, p in ipairs(tab.panes) do
+      if p.has_unseen_output then text_color = c.yellow end
+    end
+  end
+
+  local prefix = string.format(' %s %d  ', icon, tab.tab_index + 1)
+  local suffix = pane.is_zoomed and (' ' .. nf.md_arrow_expand_all .. ' ') or ' '
+  -- 3 = two end caps plus the gap after the pill
+  local room = max_width - wezterm.column_width(prefix .. suffix) - 3
+  title = wezterm.truncate_right(title, math.max(1, room))
+
+  local items = {}
+  if tab.is_active then table.insert(items, { Attribute = { Intensity = 'Bold' } }) end
+  pill(items, color, text_color, prefix .. title .. suffix)
+  return items
+end)
+
+-- =========================================================
+-- Status bar
+-- =========================================================
+
+local function current_dir(pane)
+  local uri = pane:get_current_working_dir()
+  if not uri then return nil end
+
+  local path
+  if type(uri) == 'userdata' or type(uri) == 'table' then
+    path = uri.file_path
+  else
+    path = tostring(uri):gsub('^file://[^/]*', '')
+  end
+  if not path then return nil end
+
+  path = path:gsub('(.)/$', '%1')
+  if path == wezterm.home_dir then return '~' end
+  return basename(path) ~= '' and basename(path) or '/'
+end
+
+wezterm.on('update-status', function(window, pane)
+  -- Left badge: workspace, or the active mode
+  local label, color = window:active_workspace(), c.pink
+  local mode = window:active_key_table()
+  if mode then label, color = mode, c.yellow end
+
+  -- Space between the window edges and the outermost pills
+  local edge = ' '
+  local left = { { Background = { Color = c.void } }, { Text = edge } }
+  pill(left, color, c.void, ' ' .. nf.md_lightning_bolt .. ' ' .. label:upper() .. ' ')
+  window:set_left_status(wezterm.format(left))
+
+  -- Right side: folder, battery, host, clock
+  local right = {}
+
+  local dir = current_dir(pane)
+  if dir then
+    pill(right, c.panel, c.cyan, nf.md_folder .. ' ' .. wezterm.truncate_right(dir, 24))
+  end
+
+  for _, b in ipairs(wezterm.battery_info()) do
+    local charge = b.state_of_charge * 100
+    local icon = b.state == 'Charging' and nf.md_battery_charging or nf.md_battery
+    local tint = charge <= 20 and c.red or c.green
+    pill(right, c.panel, tint, string.format('%s %.0f%%', icon, charge))
+    break
+  end
+
+  pill(right, c.panel, c.violet, nf.md_server .. ' ' .. wezterm.hostname())
+  pill(right, c.cyan, c.void, nf.md_clock_outline .. ' ' .. wezterm.strftime('%a %d %b  %H:%M'))
+
+  -- pill() already leaves one trailing space, so add one less
+  table.insert(right, { Background = { Color = c.void } })
+  table.insert(right, { Text = edge:sub(2) })
+
+  window:set_right_status(wezterm.format(right))
+end)
+
+-- =========================================================
+-- Startup
+-- =========================================================
+
+config.default_workspace = 'main'
+
+wezterm.on('gui-startup', function(cmd)
+  local _, _, window = wezterm.mux.spawn_window(cmd or {})
+  window:gui_window():maximize()
+end)
+
+-- =========================================================
+-- Performance
+-- =========================================================
+
 config.scrollback_lines = 20000
+config.enable_kitty_keyboard = true
+config.front_end = 'WebGpu'
+config.animation_fps = 60 -- smoother cursor fade
+config.max_fps = 120
+config.audible_bell = 'Disabled'
+config.check_for_updates = false
+
+-- =========================================================
+-- Keybindings
+-- =========================================================
+
+config.keys = {
+  -- Tabs
+  { key = 't', mods = 'CTRL|SHIFT', action = act.SpawnTab 'CurrentPaneDomain' },
+  { key = 'w', mods = 'CTRL|SHIFT', action = act.CloseCurrentTab { confirm = true } },
+  { key = 'Tab', mods = 'CTRL', action = act.ActivateTabRelative(1) },
+  { key = 'Tab', mods = 'CTRL|SHIFT', action = act.ActivateTabRelative(-1) },
+
+  -- Panes: D = side by side, E = stacked
+  { key = 'd', mods = 'CTRL|SHIFT', action = act.SplitHorizontal { domain = 'CurrentPaneDomain' } },
+  { key = 'e', mods = 'CTRL|SHIFT', action = act.SplitVertical { domain = 'CurrentPaneDomain' } },
+
+  { key = 'h', mods = 'ALT', action = act.ActivatePaneDirection 'Left' },
+  { key = 'l', mods = 'ALT', action = act.ActivatePaneDirection 'Right' },
+  { key = 'k', mods = 'ALT', action = act.ActivatePaneDirection 'Up' },
+  { key = 'j', mods = 'ALT', action = act.ActivatePaneDirection 'Down' },
+
+  -- Font
+  { key = '=', mods = 'CTRL', action = act.IncreaseFontSize },
+  { key = '-', mods = 'CTRL', action = act.DecreaseFontSize },
+  { key = '0', mods = 'CTRL', action = act.ResetFontSize },
+
+  -- Quick access
+  { key = 'f', mods = 'CTRL|SHIFT', action = act.Search 'CurrentSelectionOrEmptyString' },
+  { key = 'F11', mods = 'NONE', action = act.ToggleFullScreen },
+  { key = 'r', mods = 'CTRL|SHIFT', action = act.ReloadConfiguration },
+}
+
+-- =========================================================
+-- Mouse and links
+-- =========================================================
+
+config.mouse_bindings = {
+  {
+    event = { Up = { streak = 1, button = 'Left' } },
+    mods = 'CTRL',
+    action = act.OpenLinkAtMouseCursor,
+  },
+}
+
+config.hyperlink_rules = wezterm.default_hyperlink_rules()
+
+-- =========================================================
+-- Extra touches
+-- =========================================================
+
+-- Command palette (Ctrl+Shift+P) and emoji picker (Ctrl+Shift+U)
+config.command_palette_bg_color = c.panel
+config.command_palette_fg_color = c.text
+config.command_palette_font_size = 13.0
+config.char_select_bg_color = c.panel
+config.char_select_fg_color = c.text
+
+-- Search and copy mode highlights
+config.colors.copy_mode_active_highlight_bg = { Color = c.pink }
+config.colors.copy_mode_active_highlight_fg = { Color = c.void }
+config.colors.copy_mode_inactive_highlight_bg = { Color = c.overlay }
+config.colors.copy_mode_inactive_highlight_fg = { Color = c.cyan }
+
+-- Quick select labels (Ctrl+Shift+Space)
+config.colors.quick_select_label_bg = { Color = c.yellow }
+config.colors.quick_select_label_fg = { Color = c.void }
+config.colors.quick_select_match_bg = { Color = c.overlay }
+config.colors.quick_select_match_fg = { Color = c.green }
+
+-- Silent bell: the cursor flashes instead
+config.colors.visual_bell = c.yellow
+config.visual_bell = {
+  fade_in_duration_ms = 75,
+  fade_out_duration_ms = 200,
+  target = 'CursorColor',
+}
 
 return config
 EOF
@@ -1111,10 +1581,10 @@ setup_sshd_firewall() {
 prompt_git_identity() {
   local key=$1 gh_field=$2 value input
   [[ -n $(git config --global "$key" || true) ]] && return 0
-  value=$(gh api user --jq ".$gh_field // empty" 2>/dev/null || true)
+  value=$(gh api user --jq ".$gh_field // empty" 2>/dev/null) || value=
   # The profile email is often private (null); fall back to GitHub's noreply address.
   if [[ -z $value && $key == user.email ]]; then
-    value=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"' 2>/dev/null || true)
+    value=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"' 2>/dev/null) || value=
   fi
   read -r -p "Git $key [$value]: " input || input=
   value=${input:-$value}
@@ -1146,10 +1616,10 @@ setup_github() {
 # lets terminal users adjust that set; non-interactive runs retain the old behavior.
 # `--only` narrows execution; `--skip` removes components from the default set.
 COMPONENTS=(
-  dnf-config upgrade rpmfusion flatpak-remotes multimedia nvidia core extra
-  desktop starship claudecode worktrunk dust docker wezterm lazygit zen localsend
-  uv bun zed lazydocker toolbox nerd-font zsh-setup configs starship-theme
-  sshd mok github flatpak-update ente-auth unity-hub
+  dnf-config upgrade rpmfusion flatpak-remotes multimedia nvidia gpu-unlock core extra
+  desktop starship claudecode dust docker wezterm lazygit zen localsend
+  uv bun zed lazydocker toolbox nerd-font zsh-setup worktrunk configs
+  starship-theme sshd flatpak-update ente-auth unity-hub mok github
 )
 
 declare -A COMPONENT_DESCRIPTION=(
@@ -1159,6 +1629,7 @@ declare -A COMPONENT_DESCRIPTION=(
   [flatpak-remotes]="Install Flatpak and configure Flathub/Fedora remotes"
   [multimedia]="Install full FFmpeg and multimedia codecs"
   [nvidia]="Detect NVIDIA hardware and install the appropriate driver"
+  [gpu-unlock]="Unlock tensor throughput on supported RTX 20/30/40 GPUs"
   [core]="Install core command-line packages"
   [extra]="Install optional CLI packages"
   [desktop]="Install desktop-specific tools and Papirus icons"
@@ -1240,7 +1711,7 @@ Examples:
   ./fedora-setup.sh --only multimedia --skip nvidia
 
 Component dependencies are enabled automatically when needed (for example,
-multimedia enables RPM Fusion, and NVIDIA enables Secure Boot key enrollment).
+multimedia enables RPM Fusion, and NVIDIA or GPU unlock enables Secure Boot key enrollment).
 A required dependency can be re-enabled even if it also appears in --skip.
 sshd is opt-in; enabling Docker adds your user to the root-equivalent docker group.
 EOF
@@ -1335,7 +1806,7 @@ resolve_selection() {
   fi
   # NVIDIA on Secure Boot may require MOK enrollment; enroll_mok is a no-op
   # when Secure Boot is disabled or the key is already enrolled.
-  if is_selected nvidia; then
+  if is_selected nvidia || is_selected gpu-unlock; then
     SELECTED_COMPONENTS[mok]=1
   fi
   if is_selected zen || is_selected localsend || is_selected wezterm || is_selected ente-auth; then
@@ -1373,7 +1844,7 @@ select_components_tui() {
   cols=$(tput cols 2>/dev/null || printf '80')
   [[ $rows =~ ^[0-9]+$ ]] || rows=24
   [[ $cols =~ ^[0-9]+$ ]] || cols=80
-  page_size=$((rows - 7))
+  page_size=$((rows - 8))
   ((page_size < 3)) && page_size=3
   desc_width=$((cols - 26))
   ((desc_width < 12)) && desc_width=12
@@ -1423,7 +1894,13 @@ select_components_tui() {
     [[ -z $message ]] || printf '\033[1;33m%s\033[0m\n' "$message"
     message=
 
-    IFS= read -rsn1 key
+    # A failed read (terminal closed) leaves key empty, which would otherwise
+    # look like Enter and start the install.
+    if ! IFS= read -rsn1 key; then
+      tui_restore_terminal
+      echo "Lost terminal input; nothing was changed." >&2
+      return 1
+    fi
     case $key in
       $'\033')
         # Read a CSI arrow-key sequence without blocking on a lone Escape key.
@@ -1510,6 +1987,8 @@ run_component() {
 # Summary
 # ---------------------------------------------------------------------------
 
+succeeded() { is_selected "$1" && [[ " ${FAILED[*]-} " != *" $1 "* ]]; }
+
 print_summary() {
   echo
   if ((${#FAILED[@]})); then
@@ -1525,15 +2004,19 @@ print_summary() {
     if ((HYBRID)); then
       echo "Hybrid GPU: run apps on the NVIDIA GPU with 'prime-run <app>' (or the discrete-GPU option in the app menu)."
     fi
-    if ((NEEDS_MOK)); then
-      echo "Secure Boot: at the reboot screen choose 'Enroll MOK' -> Continue -> Yes, then enter the password you set."
-    fi
+  fi
+  if ((NEEDS_MOK)); then
+    echo "Secure Boot: at the reboot screen choose 'Enroll MOK' -> Continue -> Yes, then enter the password you set."
   fi
   # Only mention next steps for things that were actually selected.
   local reasons=() joined
   ((NV_REBOOT)) && reasons+=("the NVIDIA driver")
-  is_selected zsh-setup && reasons+=("zsh as your login shell")
-  is_selected docker && reasons+=("the docker group (equivalent to root access)")
+  if ((GPU_UNLOCK_REBOOT)); then
+    echo "GPU unlock: installed and enabled for the next boot."
+    reasons+=("GPU unlock")
+  fi
+  succeeded zsh-setup && reasons+=("zsh as your login shell")
+  succeeded docker && reasons+=("the docker group (equivalent to root access)")
   echo
   echo "Next steps:"
   if ((${#reasons[@]})); then
@@ -1593,12 +2076,12 @@ main() {
   # Install selected components in dependency-friendly order.
   run_component multimedia "Installing full FFmpeg and multimedia support" install_multimedia
   run_component nvidia "Detecting NVIDIA GPU and installing its driver" setup_nvidia
+  run_component gpu-unlock "Installing GPU unlock for supported NVIDIA cards" setup_gpu_unlock
   run_component core "Installing core packages" install_core
   run_component extra "Installing extra CLI tools" install_extra_packages
   run_component desktop "Configuring desktop-specific tools" setup_desktop
   run_component starship "Installing Starship" install_starship
   run_component claudecode "Installing Claude Code" install_claudecode
-  run_component worktrunk "Installing Worktrunk" install_worktrunk
   run_component dust "Installing dust" install_dust
   run_component docker "Installing Docker" install_docker
   run_component wezterm "Installing WezTerm" install_wezterm
@@ -1612,14 +2095,17 @@ main() {
   run_component toolbox "Installing JetBrains Toolbox" install_toolbox
   run_component nerd-font "Installing JetBrainsMono Nerd Font" install_nerd_font
   run_component zsh-setup "Configuring Zsh / Oh My Zsh" setup_shell
+  # After zsh-setup, so ~/.zshrc exists when worktrunk adds its integration.
+  run_component worktrunk "Installing Worktrunk" install_worktrunk
   run_component configs "Writing Git/tmux/WezTerm configs" setup_configs
   run_component starship-theme "Theming the Starship prompt" setup_starship
   run_component sshd "Enabling sshd and opening the SSH firewall service" setup_sshd_firewall
-  run_component mok "Secure Boot key enrollment (only if needed)" enroll_mok
-  run_component github "Setting up GitHub CLI and Git identity" setup_github
   run_component flatpak-update "Updating Flatpak applications" update_flatpak
   run_component ente-auth "Installing Ente Auth" install_ente_auth
   run_component unity-hub "Installing Unity Hub" install_unity_hub
+  # These two prompt for input, so they run after the unattended work.
+  run_component mok "Secure Boot key enrollment (only if needed)" enroll_mok
+  run_component github "Setting up GitHub CLI and Git identity" setup_github
 
   print_summary
   # Non-zero exit when any best-effort component failed, so wrappers/CI can tell.
