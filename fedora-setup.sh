@@ -810,11 +810,12 @@ fi
 
 # Navigation and utilities
 cmkdir() {
-  [[ -n "$1" ]] || {
+  [[ $# -eq 1 && -n "$1" ]] || {
     printf 'Usage: cmkdir DIRECTORY\n' >&2
     return 2
   }
-  mkdir -p -- "$1" && cd -- "$1"
+
+  command mkdir -p -- "$1" && cd -- "$1"
 }
 
 alias ..='cd ..'
@@ -842,7 +843,7 @@ if (( $+commands[claude] )); then
             return 1
         fi
 
-        local seconds=$(( h * 3600 + m * 60 ))
+        local seconds=$(( 10#$h * 3600 + 10#$m * 60 ))
         echo "Waiting ${h}h ${m}m before resuming session ${session_id}..."
         sleep "$seconds" &&
             claude --resume "$session_id" -p "Continue"
