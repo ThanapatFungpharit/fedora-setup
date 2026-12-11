@@ -826,8 +826,8 @@ alias zshconfig='nano ~/.zshrc'
 alias ohmyzsh='nano ~/.oh-my-zsh'
 
 if (( $+commands[claude] )); then
-    alias claude-o='claude --model opus --advisor off'
-    alias claude-so='claude --model sonnet --advisor opus'
+    alias claude-o='claude --model opus'
+    alias claude-s='claude --model sonnet --advisor opus'
     alias claude-h='claude --model haiku --advisor sonnet'
     waitclaude() {
         if [[ $# -lt 1 || -z "$1" ]]; then
